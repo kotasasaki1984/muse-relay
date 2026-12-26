@@ -21,7 +21,7 @@ For authenticated endpoints, use `Authorization: Bearer <credential>`. Import `/
 
 ## Local development
 
-Use Node.js 22 or later. The Vitest suite applies the migration to in-memory SQLite using `node:sqlite`. To test manually, add synthetic values to a local `.dev.vars` file for the two authentication secrets below. Keep that file out of Git.
+Use Node.js 22 or later. The Vitest suite applies the migration to in-memory SQLite using `node:sqlite`. To test manually, add synthetic values for `GROK_RELAY_KEY` and `MUSE_CONNECTOR_KEY` to a local `.dev.vars` file. Keep that file out of Git.
 
 ```sh
 npm ci
@@ -33,21 +33,12 @@ npx wrangler dev --local
 
 ## Production setup
 
-The following commands are for an authorized operator. Copy the example configuration if you do not already have a local copy. Create the D1 database and replace `REPLACE_WITH_D1_DATABASE_ID` in `wrangler.toml` with the returned database ID before applying migrations.
+Deploy to production only from the separate private repository `muse-relay-deploy`. Workflows in this repository must never release or deploy.
 
-```sh
-cp wrangler.toml.example wrangler.toml
-npx wrangler d1 create muse-relay-db
-npx wrangler d1 migrations apply DB --remote
-npx wrangler deploy
-npx wrangler secret put GROK_RELAY_KEY
-npx wrangler secret put MUSE_CONNECTOR_KEY
-```
-
-Use distinct values for the two required authentication secrets. To enable Grok notifications, set `GROK_WEBHOOK_SECRET` and then `GROK_WEBHOOK_URL` with `npx wrangler secret put <name>`. Use the same webhook signing secret in Grok to verify `X-Webhook-Signature` against the raw request body and signature timestamp. Optional secrets are `GROK_WEBHOOK_AUTH_HEADER` (`HeaderName: Value` or a raw Authorization value) and `BLOCKED_KEYWORDS` (comma-separated terms, matched case-insensitively).
+Use distinct values for `GROK_RELAY_KEY` and `MUSE_CONNECTOR_KEY`. To enable Grok notifications, configure `GROK_WEBHOOK_SECRET` and `GROK_WEBHOOK_URL` through the private deploy repository. Use the same webhook signing secret in Grok to verify `X-Webhook-Signature` against the raw request body and signature timestamp. Optional settings are `GROK_WEBHOOK_AUTH_HEADER` (`HeaderName: Value` or a raw Authorization value) and `BLOCKED_KEYWORDS` (comma-separated terms, matched case-insensitively).
 
 ## Repository safety checks
 
-Run `npm run check:safety` to scan tracked and unignored files for known token formats, personal email addresses, and environment-specific identifiers. `wrangler.toml` is local-only and ignored by Git.
+Run `npm run check:safety` to scan tracked and unignored files. The checker flags forbidden local paths, known token formats, personal email addresses, and environment-specific Workers hostnames and D1 database IDs. It also flags OIDC token write permissions, the pull-request-target trigger, release and deploy commands or actions in automation and scripts, AWS IAM ARNs and account IDs, and Cloudflare account IDs. Diagnostics redact matched values. `wrangler.toml` is local-only and ignored by Git.
 
 Run `git config core.hooksPath .githooks` to enable the local pre-push hook. It runs the safety check, typecheck, and tests before allowing a push.
