@@ -37,12 +37,20 @@ export async function notifyGrok(
     headers.set("X-Webhook-Signature", `t=${timestamp},v1=${hex}`);
 
     const response = await fetchImpl(env.GROK_WEBHOOK_URL, {
-      method: "POST", body: rawBody, headers, redirect: "error",
+      method: "POST", body: rawBody, headers, redirect: "manual",
     });
-    if (!response.ok) {
-      console.warn(JSON.stringify({ event: "webhook_failed", status: response.status }));
+    const redirected = response.status >= 300 && response.status < 400;
+    if (redirected || !response.ok) {
+      console.warn(JSON.stringify(
+        redirected
+          ? { event: "webhook_failed", status: response.status, reason: "redirect" }
+          : { event: "webhook_failed", status: response.status },
+      ));
     }
-  } catch {
-    console.warn(JSON.stringify({ event: "webhook_failed" }));
+  } catch (error) {
+    console.warn(JSON.stringify({
+      event: "webhook_failed",
+      error: error instanceof Error ? error.name : "unknown",
+    }));
   }
 }

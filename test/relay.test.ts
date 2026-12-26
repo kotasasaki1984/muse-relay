@@ -447,6 +447,47 @@ describe("webhooks and ask", () => {
     }
   });
 
+  it("passes redirect manual to the webhook fetch", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
+    const relay = fixture({ fetchImpl });
+    relay.env.GROK_WEBHOOK_URL = "https://bot.example.test/hook";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect((await relay.send("Manual redirect option", museKey, "webhook-thread")).status).toBe(201);
+    await Promise.all(relay.background);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl.mock.calls[0]![1]).toEqual(expect.objectContaining({ method: "POST", redirect: "manual" }));
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([301, 302, 307, 308])("treats a %i redirect response as a webhook failure", async (status) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status }));
+    const relay = fixture({ fetchImpl });
+    relay.env.GROK_WEBHOOK_URL = "https://bot.example.test/hook";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect((await relay.send("Redirect is a failure", museKey, "webhook-thread")).status).toBe(201);
+    await Promise.all(relay.background);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(JSON.parse(warn.mock.calls[0]![0] as string)).toEqual({ event: "webhook_failed", status, reason: "redirect" });
+  });
+
+  it("logs only the error type when the webhook fetch throws", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(
+      new TypeError("failed for https://bot.example.test/hook with " + webhookSecret),
+    );
+    const relay = fixture({ fetchImpl });
+    relay.env.GROK_WEBHOOK_URL = "https://bot.example.test/hook";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const message = "Body must not appear in logs";
+    expect((await relay.send(message, museKey, "webhook-thread")).status).toBe(201);
+    await Promise.all(relay.background);
+    expect(warn).toHaveBeenCalledOnce();
+    const logged = warn.mock.calls[0]![0] as string;
+    expect(JSON.parse(logged)).toEqual({ event: "webhook_failed", error: "TypeError" });
+    expect(logged).not.toContain(webhookSecret);
+    expect(logged).not.toContain("bot.example.test");
+    expect(logged).not.toContain(message);
+  });
+
   it("returns the first new Grok reply in the ask thread and sends a Muse webhook", async () => {
     const relay = fixture({
       askTimeoutMs: 500,
