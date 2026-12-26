@@ -1,0 +1,14 @@
+#!/bin/sh
+
+run_step() {
+  step=$1
+  shift
+  if ! "$@"; then
+    printf 'pre-push: %s failed\n' "$step" >&2
+    exit 1
+  fi
+}
+
+run_step public-safety node scripts/check-public-safety.mjs
+run_step typecheck npm run typecheck
+run_step tests npm test
