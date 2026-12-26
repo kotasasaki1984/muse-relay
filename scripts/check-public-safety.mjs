@@ -14,6 +14,33 @@ const email = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}(?![a-z0-
 const allowedEmailDomain = /(?:^|\.)(?:example\.(?:com|org|net|jp)|users\.noreply\.github\.com)$/i;
 const token = /\b(?:sk-|gh[pous]_|github_pat_|mgst_|xox[abprs]-)[a-zA-Z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const dummyComment = /(?:\/\/|\/\*|#|<!--)[ \t]*public-safety: allow-dummy[ \t]*(?:\*\/|-->)?[ \t]*$/;
+const oidcWrite = /(?<![\w.-])(?:"id-token"|'id-token'|id-token)\s*:\s*(?:"write"|'write'|write(?![\w.-]))/gi;
+const pullRequestTarget = /pull_request_target/gi;
+const shellSpace = String.raw`(?:\s|\\\r?\n)+`;
+const deployCommand = new RegExp(
+  String.raw`(?<![\w.-])(?:wrangler(?:@[\w.-]+)?${shellSpace}(?:(?:pages${shellSpace}|versions${shellSpace})?deploy|versions${shellSpace}upload|publish)|gh${shellSpace}release${shellSpace}(?:create|edit|upload)|npm${shellSpace}publish)(?![\w.-])`,
+  "gi",
+);
+const deployAction = /(?<![\w.-])(?:cloudflare\/(?:wrangler|pages)-action|aws-actions\/configure-aws-credentials|peaceiris\/actions-gh-pages)(?![\w.-])|(?<![\w.-])uses["']?[ \t]*:[ \t]*["']?(?:[\w.-]+\/)+[\w.-]*\b(?:deploy(?:ment)?|release|publish)\b[\w.-]*(?=@)/gi;
+const iamRoleArn = /arn:aws(?:-cn|-us-gov)?:iam::\d{12}:[\w+=,.@/-]*/gi;
+const awsAccountSetting = /(?<![\w.-])["']?(?:aws_account_id|aws-account-id|account-id)["']?\s*[:=]\s*(?:"\d{12}"|'\d{12}'|\d{12}(?![\w-]|\.\d))/gi;
+const workflowAccount = /(?<![\w.-])\d{12}(?![\w-]|\.\d)/g;
+const cloudflareAccountSetting = /(?<![\w.-])["']?(?:cloudflare_account_id|account_id|accountId)["']?\s*[:=]\s*(?:"[a-f0-9]{32}"|'[a-f0-9]{32}'|[a-f0-9]{32}(?![\w-]|\.\d))/gi;
+const automationPath = /^\.github\/(?:workflows\/[^/]+\.ya?ml$|actions\/)/i;
+const scriptPath = /^(?:scripts\/|\.githooks\/|package\.json$)|\.sh$/i;
+const repositoryRules = [
+  ["oidc-id-token-write", oidcWrite],
+  ["pull-request-target", pullRequestTarget],
+  ["aws-iam-role-arn", iamRoleArn],
+  ["aws-account-id", awsAccountSetting],
+  ["cloudflare-account-id", cloudflareAccountSetting],
+];
+const deployRules = [
+  ["deploy-command", deployCommand],
+  ["deploy-command", deployAction],
+];
+const automationRules = [["aws-account-id", workflowAccount]];
+const pathRedactions = [...repositoryRules, ...deployRules, ...automationRules];
 
 function privateWorkerSubdomain(label) {
   const subdomain = label.toLowerCase();
@@ -27,6 +54,7 @@ function personalEmail(address) {
 function displayPath(path) {
   if (path.startsWith(".secrets/")) return ".secrets/[redacted]";
 
+  for (const [, pattern] of pathRedactions) path = path.replace(pattern, "[redacted]");
   return JSON.stringify(path.split("/").map((part) => part
     .replace(token, "[redacted]")
     .replace(uuid, "[redacted]")
@@ -55,9 +83,10 @@ function readCandidate(root, path) {
 
   const target = join(parent, filename);
   const stat = lstatSync(target);
-  if (stat.isSymbolicLink()) return readlinkSync(target, "utf8");
+  if (stat.isSymbolicLink()) return { contents: readlinkSync(target, "utf8"), executable: false };
   if (!stat.isFile()) throw new Error("Not a regular file");
-  return readFileSync(target, "utf8");
+  const contents = readFileSync(target, "utf8");
+  return { contents, executable: (stat.mode & 0o111) !== 0 || contents.startsWith("#!") };
 }
 
 function main() {
@@ -89,17 +118,36 @@ function main() {
     }
   }
 
+  function checkRules(path, contents, rules) {
+    for (const [rule, pattern] of rules) {
+      let line = 1;
+      let newline = contents.indexOf("\n");
+      for (const { index } of contents.matchAll(pattern)) {
+        while (newline !== -1 && newline < index) {
+          line += 1;
+          newline = contents.indexOf("\n", newline + 1);
+        }
+        report(path, line, rule);
+      }
+    }
+  }
+
   for (const path of paths) {
     if (path === "wrangler.toml" || path === ".secrets" || path.startsWith(".secrets/")) {
       report(path, 1, "forbidden-path");
       continue;
     }
-    checkText(path, 1, path);
     if (path === checkerPath) continue;
+    const automation = automationPath.test(path);
+    const script = scriptPath.test(path);
+    checkText(path, 1, path);
+    checkRules(path, path, repositoryRules);
+    if (automation) checkRules(path, path, automationRules);
+    if (automation || script) checkRules(path, path, deployRules);
 
-    let contents;
+    let candidate;
     try {
-      contents = readCandidate(root, path);
+      candidate = readCandidate(root, path);
     } catch (error) {
       // Git lists tracked files even when they have been removed locally.
       if (error.code !== "ENOENT") report(path, 1, "unreadable-file");
@@ -107,6 +155,10 @@ function main() {
     }
 
     scanned += 1;
+    const { contents, executable } = candidate;
+    checkRules(path, contents, repositoryRules);
+    if (automation) checkRules(path, contents, automationRules);
+    if (automation || script || executable) checkRules(path, contents, deployRules);
     for (const [index, line] of contents.split(/\r?\n/).entries()) {
       checkText(path, index + 1, line, path.startsWith("test/") && dummyComment.test(line));
     }
