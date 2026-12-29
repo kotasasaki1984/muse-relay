@@ -1,10 +1,12 @@
+import { processOutboxBatch } from "./core/outbox";
+import type { MuseConfig, MuseRepository, OutboxNotifier } from "./core/ports";
 import { sensitiveCategory } from "./guard";
 import { isObject, RelayError } from "./http";
-import { rateExceeded, rateWindow } from "./rate-limit";
-import type { Env, Message, PostedMessage, Sender } from "./types";
-import { notifyGrok } from "./webhook";
+import { rateWindow } from "./rate-limit";
+import type { Message, PostedMessage, Sender } from "./types";
 
-const messageColumns = "id, thread_id, sender, body AS text, created_at";
+export const MAX_ASK_TIMEOUT_MS = 20_000; // R4: <= 20s to leave >= 5s headroom under HTTP API 30s limit
+const OUTBOX_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface ListOptions {
   thread_id?: string;
@@ -13,15 +15,16 @@ export interface ListOptions {
   limit: number;
 }
 
-const readers = {
-  grok: { opposite: "muse", readColumn: "read_by_grok" },
-  muse: { opposite: "grok", readColumn: "read_by_muse" },
-} as const;
-
 function threadId(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || !value.trim()) throw new RelayError(400, "invalid_thread_id");
   return value;
+}
+
+export function assertWritable(config: Pick<MuseConfig, "WRITE_MODE">): void {
+  if (config.WRITE_MODE === "readonly") {
+    throw new RelayError(503, "write_frozen");
+  }
 }
 
 export function listOptions(input: Record<string, unknown>): ListOptions {
@@ -35,19 +38,26 @@ export function listOptions(input: Record<string, unknown>): ListOptions {
 }
 
 export async function postMessage(
-  env: Env,
-  ctx: Pick<ExecutionContext, "waitUntil">,
+  repo: MuseRepository,
+  config: MuseConfig,
   sender: Sender,
   input: unknown,
   now: Date,
-  fetchImpl: typeof fetch,
+  options: {
+    idempotencyKey?: string;
+    scheduleBackground?: (task: Promise<unknown>) => void;
+    outboxNotifier?: OutboxNotifier;
+    fetchImpl?: typeof fetch;
+    nowFn?: () => Date;
+  } = {},
 ): Promise<PostedMessage> {
+  assertWritable(config);
   if (!isObject(input) || typeof input.text !== "string" || !input.text.trim()) {
     throw new RelayError(400, "invalid_text");
   }
   const thread = threadId(input.thread_id) ?? crypto.randomUUID();
   if (sender === "grok") {
-    const category = sensitiveCategory(input.text, env.BLOCKED_KEYWORDS);
+    const category = sensitiveCategory(input.text, config.BLOCKED_KEYWORDS);
     if (category) {
       console.log(JSON.stringify({ event: "message_blocked", sender, blocked_category: category }));
       throw new RelayError(400, "blocked_sensitive_content", category);
@@ -57,109 +67,102 @@ export async function postMessage(
   const createdAt = now.toISOString();
   const timestamp = now.getTime();
   const [minuteAgo, hourAgo] = rateWindow(timestamp);
-  const rateParams = [minuteAgo, sender, hourAgo] as const;
-  // A D1 batch runs in one transaction. Each insert is conditional on the
-  // preceding statement changing a row, so rejected posts leave no writes.
-  const results = await env.DB.batch<{ id?: number; hop_count?: number; rate_exceeded?: number }>([
-    env.DB.prepare(`
-      WITH allowed AS (SELECT NOT (${rateExceeded}) AS allowed)
-      INSERT INTO threads (id, hop_count, created_at, updated_at)
-      SELECT ?, 1, ?, ? FROM allowed WHERE allowed
-      ON CONFLICT (id) DO UPDATE SET hop_count = hop_count + 1, updated_at = excluded.updated_at
-      WHERE threads.hop_count < threads.max_hops
-      RETURNING hop_count
-    `).bind(...rateParams, thread, createdAt, createdAt),
-    env.DB.prepare(`
-      INSERT INTO messages (thread_id, sender, body, created_at)
-      SELECT ?, ?, ?, ? WHERE changes() = 1
-      RETURNING id
-    `).bind(thread, sender, input.text, createdAt),
-    env.DB.prepare(`
-      INSERT INTO rate_limits (sender, created_at)
-      SELECT ?, ? WHERE changes() = 1
-    `).bind(sender, timestamp),
-    env.DB.prepare(`SELECT (${rateExceeded}) AS rate_exceeded`).bind(...rateParams),
-  ]);
+  const bodyIdemp = typeof input.idempotency_key === "string" && input.idempotency_key.trim()
+    ? input.idempotency_key.trim()
+    : undefined;
+  const idempotencyKey = options.idempotencyKey?.trim() || bodyIdemp;
 
-  const updated = results[0]?.results[0];
-  const inserted = results[1]?.results[0];
-  if (!updated) {
-    if (results[3]?.results[0]?.rate_exceeded) throw new RelayError(429, "rate_limit_exceeded");
-    throw new RelayError(429, "max_hops_exceeded");
+  const outbox =
+    sender === "muse" && config.GROK_WEBHOOK_URL
+      ? {
+          id: `out_${crypto.randomUUID()}`,
+          eventId: `evt_${crypto.randomUUID()}`,
+          destinationUrl: config.GROK_WEBHOOK_URL,
+          expiresAt: new Date(timestamp + OUTBOX_TTL_MS).toISOString(),
+        }
+      : undefined;
+
+  const result = await repo.postMessageAtomic({
+    sender,
+    threadId: thread,
+    text: input.text,
+    createdAt,
+    timestampMs: timestamp,
+    minuteAgoMs: minuteAgo,
+    hourAgoMs: hourAgo,
+    idempotencyKey,
+    outbox,
+  });
+
+  if (!result.replayed && result.outboxId) {
+    if (options.outboxNotifier) {
+      // AWS path: enqueue outbox ID to SQS after DB commit (DB row remains pending if SQS fails -> sweeper recovers)
+      try {
+        await options.outboxNotifier.enqueue(result.outboxId);
+      } catch (err) {
+        console.warn(JSON.stringify({ event: "outbox_enqueue_failed", error: err instanceof Error ? err.name : "unknown" }));
+      }
+    } else if (options.scheduleBackground && options.fetchImpl) {
+      // Cloudflare Workers path: best-effort immediate delivery; failures remain pending in DB for cron/queue retry
+      const outboxId = result.outboxId;
+      const fetchImpl = options.fetchImpl;
+      const nowFn = options.nowFn ?? (() => now);
+      options.scheduleBackground(processOutboxBatch(repo, config, fetchImpl, nowFn, { limit: 1, onlyId: outboxId }));
+    }
   }
 
-  if (inserted?.id === undefined || updated.hop_count === undefined) throw new Error();
-  if (sender === "muse" && env.GROK_WEBHOOK_URL) {
-    ctx.waitUntil(notifyGrok(env, { thread_id: thread, message_id: inserted.id, created_at: createdAt }, fetchImpl));
-  }
-
-  return { id: inserted.id, thread_id: thread, hop_count: updated.hop_count };
+  return result.posted;
 }
 
-export async function listMessages(db: D1Database, sender: Sender, options: ListOptions) {
-  const { opposite, readColumn } = readers[sender];
-  const filters = ["sender = ?", "id > ?"];
-  const bindings: (number | string)[] = [opposite, options.since];
-  if (options.thread_id !== undefined) {
-    filters.push("thread_id = ?");
-    bindings.push(options.thread_id);
-  }
-  if (options.unread_only) filters.push(`${readColumn} = 0`);
-  const { results } = await db.prepare(`
-    SELECT ${messageColumns} FROM messages
-    WHERE ${filters.join(" AND ")} ORDER BY id ASC LIMIT ?
-  `).bind(...bindings, options.limit).all<Message>();
-  return { messages: results };
+export async function listMessages(repo: MuseRepository, sender: Sender, options: ListOptions) {
+  return repo.listMessages({ sender, ...options });
 }
 
-export async function ackMessages(db: D1Database, sender: Sender, input: unknown) {
+export async function ackMessages(repo: MuseRepository, config: Pick<MuseConfig, "WRITE_MODE">, sender: Sender, input: unknown) {
+  assertWritable(config);
   const id = isObject(input) ? input.up_to_id : undefined;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
     throw new RelayError(400, "invalid_up_to_id");
   }
-  const { opposite, readColumn } = readers[sender];
-  const { meta } = await db.prepare(`
-    UPDATE messages SET ${readColumn} = 1
-    WHERE sender = ? AND ${readColumn} = 0 AND id <= ?
-  `).bind(opposite, id).run();
-  return { ok: true, up_to_id: id, updated: meta.changes };
+  const updated = await repo.ackMessages(sender, id);
+  return { ok: true, up_to_id: id, updated };
 }
 
-export async function museSignal(db: D1Database) {
-  const result = await db.prepare(`
-    WITH unread_grok AS (SELECT id, created_at FROM messages WHERE sender = 'grok' AND read_by_muse = 0)
-    SELECT (SELECT COUNT(*) FROM unread_grok) AS unread,
-           COALESCE((SELECT id FROM unread_grok ORDER BY id DESC LIMIT 1), 0) AS latest_id,
-           (SELECT created_at FROM unread_grok ORDER BY id DESC LIMIT 1) AS latest_at
-  `).first<{ unread: number; latest_id: number; latest_at: string | null }>();
-  if (!result) throw new Error();
-  const { unread, latest_id, latest_at } = result;
-  return { has_unread: unread > 0, unread, latest_id, latest_at };
+export async function museSignal(repo: MuseRepository, config: Pick<MuseConfig, "SIGNAL_MINIMAL">) {
+  const summary = await repo.getSignal();
+  if (config.SIGNAL_MINIMAL === "true") {
+    return { has_unread: summary.has_unread };
+  }
+  return summary;
 }
 
 export async function waitForReply(
-  db: D1Database,
+  repo: MuseRepository,
   posted: PostedMessage,
   timeoutMs: number,
   intervalMs: number,
+  requestDeadlineMs?: number,
 ): Promise<Message | null> {
-  const deadline = performance.now() + timeoutMs;
+  const clamped = Math.min(MAX_ASK_TIMEOUT_MS, Math.max(0, timeoutMs));
+  const nowPerf = performance.now();
+  const remainingFromRequest = requestDeadlineMs !== undefined ? Math.max(0, requestDeadlineMs - nowPerf) : clamped;
+  const effectiveTimeoutMs = Math.min(clamped, remainingFromRequest);
+  if (effectiveTimeoutMs <= 0) return null;
+
+  const deadline = nowPerf + effectiveTimeoutMs;
   const expired = Symbol();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<typeof expired>(resolve => {
-    timer = setTimeout(() => resolve(expired), timeoutMs);
+  const timeout = new Promise<typeof expired>((resolve) => {
+    timer = setTimeout(() => resolve(expired), effectiveTimeoutMs);
   });
   try {
     while (performance.now() < deadline) {
-      const query = db.prepare(`
-        SELECT ${messageColumns} FROM messages
-        WHERE thread_id = ? AND sender = 'grok' AND id > ? ORDER BY id ASC LIMIT 1
-      `).bind(posted.thread_id, posted.id).first<Message>();
+      const query = repo.findReplyAfter(posted.thread_id, posted.id);
       const reply = await Promise.race([query, timeout]);
       if (reply === expired) return null;
       if (reply) return reply;
       const delay = Math.min(intervalMs, deadline - performance.now());
-      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     }
     return null;
   } finally {
@@ -167,14 +170,13 @@ export async function waitForReply(
   }
 }
 
-export async function cleanup(db: D1Database, now: Date): Promise<void> {
+export async function cleanup(repo: MuseRepository, now: Date, batchSize = 500): Promise<void> {
   const cutoff = new Date(now.getTime() - 30 * 86_400_000).toISOString();
-  await db.batch([
-    db.prepare("DELETE FROM messages WHERE created_at < ?").bind(cutoff),
-    db.prepare("DELETE FROM rate_limits WHERE created_at < ?").bind(now.getTime() - 7_200_000),
-    db.prepare(`
-      DELETE FROM threads WHERE updated_at < ?
-      AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.thread_id = threads.id)
-    `).bind(cutoff),
-  ]);
+  const rateCutoff = now.getTime() - 7_200_000;
+  // Loop in bounded batches (<= 500 rows/tx, well below DSQL 3000 row limit, R13)
+  for (let i = 0; i < 100; i++) {
+    const res = await repo.cleanupBatch(cutoff, rateCutoff, batchSize);
+    const total = res.messagesDeleted + res.rateLimitsDeleted + res.threadsDeleted + res.outboxDeleted;
+    if (total === 0) break;
+  }
 }

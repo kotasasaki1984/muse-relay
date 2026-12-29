@@ -1,6 +1,6 @@
+import type { MuseConfig, MuseRepository, OutboxNotifier } from "./core/ports";
 import { isObject, json, readJson, RelayError } from "./http";
 import { ackMessages, listMessages, listOptions, postMessage } from "./relay";
-import type { Env } from "./types";
 
 const protocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -50,67 +50,85 @@ function toolResult(data: object, isError = false) {
 
 export async function handleMcp(
   request: Request,
-  env: Env,
-  ctx: Pick<ExecutionContext, "waitUntil">,
+  repo: MuseRepository,
+  config: MuseConfig,
   now: () => Date,
   fetchImpl: typeof fetch,
+  options: {
+    publicOrigin: string;
+    scheduleBackground?: (task: Promise<unknown>) => void;
+    outboxNotifier?: OutboxNotifier;
+  },
 ): Promise<Response> {
   const origin = request.headers.get("Origin");
-  if (origin !== null && origin !== new URL(request.url).origin) {
-    return rpcError(null, -32600, "Origin forbidden", 403);
+  if (origin !== null && origin !== options.publicOrigin) {
+    return json({ error: "forbidden_origin" }, 403);
   }
   const protocol = request.headers.get("MCP-Protocol-Version");
   if (protocol && !protocolVersions.includes(protocol)) {
-    return rpcError(null, -32600, "Unsupported protocol version", 400);
+    return json({ error: "unsupported_protocol_version" }, 400);
   }
 
   let input: unknown;
   try {
     input = await readJson(request);
-  } catch {
+  } catch (error) {
+    if (error instanceof RelayError && error.status === 413) {
+      return rpcError(null, -32600, "Payload too large", 413);
+    }
     return rpcError(null, -32700, "Parse error", 400);
   }
-
-  if (!isObject(input) || input.jsonrpc !== "2.0" || typeof input.method !== "string" ||
-      (input.id !== undefined && typeof input.id !== "string" && !Number.isSafeInteger(input.id))) {
+  if (!isObject(input) || input.jsonrpc !== "2.0" || typeof input.method !== "string") {
     return rpcError(null, -32600, "Invalid Request", 400);
   }
   const { id, method, params } = input;
   if (id === undefined) return new Response(null, { status: 202 });
+  if (typeof id !== "string" && typeof id !== "number") {
+    return rpcError(null, -32600, "Invalid Request", 400);
+  }
   if (params !== undefined && !isObject(params)) return rpcError(id, -32602, "Invalid params");
-  const result = (data: object) => json({ jsonrpc: "2.0", id, result: data });
 
+  const ok = (result: object) => json({ jsonrpc: "2.0", id, result });
   switch (method) {
     case "initialize": {
       const requested = params?.protocolVersion;
       const protocolVersion = typeof requested === "string" && protocolVersions.includes(requested)
-        ? requested
-        : protocolVersions[0];
-      return result({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "muse-relay", version: "0.1.0" } });
+        ? requested : protocolVersions[0];
+      return ok({
+        protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: "muse-relay", version: "0.1.0" },
+      });
     }
     case "ping":
-      return result({});
+      return ok({});
     case "tools/list":
-      return result({ tools });
+      return ok({ tools });
     case "tools/call": {
       const name = params?.name;
-      const args = params?.arguments === undefined ? {} : params.arguments;
-      if (!isObject(args)) return rpcError(id, -32602, "Invalid tool arguments");
+      const args = params?.arguments ?? {};
+      if (typeof name !== "string" || !isObject(args)) return rpcError(id, -32602, "Invalid params");
       try {
         switch (name) {
           case "send_to_muse":
-            return result(toolResult(await postMessage(env, ctx, "grok", args, now(), fetchImpl)));
-          case "check_muse_messages":
-            return result(toolResult(await listMessages(env.DB, "grok", listOptions(args))));
+            return ok(toolResult(await postMessage(repo, config, "grok", args, now(), {
+              scheduleBackground: options.scheduleBackground,
+              outboxNotifier: options.outboxNotifier,
+              fetchImpl,
+              nowFn: now,
+            })));
+          case "check_muse_messages": {
+            const listed = await listMessages(repo, "grok", listOptions(args));
+            return ok(toolResult({ messages: listed.messages }));
+          }
           case "mark_read":
-            return result(toolResult(await ackMessages(env.DB, "grok", args)));
+            return ok(toolResult(await ackMessages(repo, config, "grok", args)));
           default:
-            return rpcError(id, -32602, "Unknown tool");
+            return rpcError(id, -32601, "Unknown tool");
         }
       } catch (error) {
-        if (error instanceof RelayError) return result(toolResult(error.toJSON(), true));
-        console.error(JSON.stringify({ event: "mcp_operation_failed", sender: "grok" }));
-        return rpcError(id, -32603, "Internal error");
+        if (error instanceof RelayError) return ok(toolResult(error.toJSON(), true));
+        throw error;
       }
     }
     default:
