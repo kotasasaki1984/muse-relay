@@ -5,3 +5,4 @@ dist/
 .secrets/
 *.log
 wrangler.toml
+dist-aws/
